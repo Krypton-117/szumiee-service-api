@@ -1,0 +1,21 @@
+# Python/runtime files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# local configuration and credentials
+.env
+.env.*
+!.env.example
+platform-db/
+
+# local/generated output
+.git/
+.gitignore
+outputs/
+private/
+
+# tests and unrelated services are not part of the profile image
+tests/
+frontend/

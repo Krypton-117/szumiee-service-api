@@ -8,17 +8,31 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_serializer
 import sqlalchemy as sa
 
-from app.api.auth import AuthRoute, check_origin
-from app.api.learning import ACCOUNT_COMPLETIONS, LEVELS, LEVEL_ALIASES, SCHEMA, _lock_progress, current_account
+from app.api.auth import AuthRoute, check_origin, me
 from app.api.learning_models import InvalidProgress, ProgressError
 from app.core import accounts
-from app.core.roles import role_match_sql
+from app.core.accounts import BUSINESS_SCHEMA as SCHEMA
+from app.profile.learning import LEVELS, LEVEL_ALIASES
+
+ACCOUNT_COMPLETIONS = f"""
+    select entry.course_id, bool_or(entry.completed) as account_completed,
+           max(entry.finished_at) filter (where entry.completed) as account_finished_at
+    from {SCHEMA}.account member
+    cross join lateral unnest((member.learning).courses) entry
+    where member.account_id = :aid
+    group by entry.course_id having count(*) = 1
+"""
 
 LevelKey = Literal['basic', 'mid', 'high', 'top']
 APPLICATION_LEVELS = ('basic', 'mid')
 router = APIRouter(prefix='/api/v1/me', tags=['certification'], route_class=AuthRoute, responses={
     401: {'model': ProgressError}, 422: {'model': InvalidProgress}, 503: {'model': ProgressError},
 })
+
+
+def current_account(request: Request) -> str:
+    """与资料和设置接口使用同一套会话验证。"""
+    return me(request).id
 
 
 @dataclass(frozen=True)
@@ -172,8 +186,31 @@ def course_conditions(connection, account_id: str, level: str, assigned: Assigne
 
 
 def _completed_courses(connection, account_id: str) -> dict[str, CourseCondition]:
-    """在同一次读取中取得各等级共用的本人课程结论。"""
-    rows = connection.execute(sa.text(ACCOUNT_COMPLETIONS), {'aid': account_id}).mappings().all()
+    """在同一次读取中取得各等级共用的本人课程结论。
+
+    云端旧版账号可能提供 ``account.learning`` 复合字段；当前自写个人页面
+    服务使用平面 ``enrollment`` 表。优先保留旧口径，字段不存在时在保存点内
+    回退到本地平面表，避免一次兼容查询失败污染后续只读事务。
+    """
+    try:
+        # 单元测试使用轻量 Mock 连接；真实 SQLAlchemy 连接才需要保存点来
+        # 从字段兼容查询失败后的事务错误状态恢复。
+        if isinstance(connection, sa.engine.Connection):
+            with connection.begin_nested():
+                rows = connection.execute(sa.text(ACCOUNT_COMPLETIONS), {'aid': account_id}).mappings().all()
+        else:
+            rows = connection.execute(sa.text(ACCOUNT_COMPLETIONS), {'aid': account_id}).mappings().all()
+    except sa.exc.ProgrammingError as error:
+        sqlstate = getattr(getattr(error, 'orig', None), 'sqlstate', None)
+        if sqlstate not in {'42P01', '42703', '42883'}:
+            raise
+        rows = connection.execute(sa.text(f"""
+            SELECT course_id,
+                   completed AS account_completed,
+                   finished_at AS account_finished_at
+              FROM {SCHEMA}.enrollment
+             WHERE account_id = :aid
+        """), {'aid': account_id}).mappings().all()
     return {row['course_id']: CourseCondition(row['course_id'], row['account_completed'], row['account_finished_at'])
             for row in rows}
 
@@ -301,17 +338,6 @@ class MyApplications(BaseModel):
     items: list[CurrentApplication]
 
 
-@dataclass(frozen=True)
-class PendingApplication:
-    """已提交且仍待部长初审的记录，保留当时的分配和逐课依据。"""
-
-    id: str
-    assignment: RouteAssignment
-    level: LevelKey
-    submitted_at: datetime
-    evidence: tuple[CourseCondition, ...]
-
-
 class ApplicationStore(Protocol):
     """持有本人分配与认定记录的事务适配，须与完成位读取共用连接。"""
 
@@ -324,10 +350,6 @@ class ApplicationStore(Protocol):
     def has_record(self, connection, account_id: str, level: LevelKey) -> bool: ...
 
     def current(self, connection, account_id: str) -> list[CurrentApplication]: ...
-
-    def pending(self, connection, identifier: str | None = None) -> list[PendingApplication]: ...
-
-    def forward(self, connection, identifier: str, manager_id: str) -> datetime | None: ...
 
     def lock_snapshot(self, connection, account_id: str) -> RouteSnapshot: ...
 
@@ -453,7 +475,9 @@ def apply_level(connection, account_id: str, body: ApplyLevel, store: Applicatio
     if store is None:
         raise HTTPException(503, '认定申请暂不可用')
     with connection.begin_nested():
-        _lock_progress(connection, account_id)
+        # 复核课程条件和提交申请期间，同一账号沿用数据库中的进度锁。
+        connection.execute(sa.text("select pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                           {"key": f"{SCHEMA}:learning-progress:{account_id}"})
         previous = store.find(connection, account_id, body.requestKey)
         if previous:
             if previous.level != body.level:
@@ -468,96 +492,6 @@ def apply_level(connection, account_id: str, body: ApplyLevel, store: Applicatio
             raise HTTPException(409, '课程条件未达标或待核对，请重新读取')
         assignment = next(item for item in snapshot.assignments if item.account_id == account_id)
         return store.create(connection, body, assignment, result.courses)
-
-
-def _require_minister(connection, manager_id: str, *, lock: bool) -> None:
-    """核实当前任职，写入时保持任职记录直到事务结束。"""
-    query = f"""select 1 from {SCHEMA}.account where account_id=:manager
-        and {role_match_sql('roles', 'department_head')}"""
-    if lock:
-        query += ' for share'
-    if not connection.execute(sa.text(query), {'manager': manager_id}).scalar():
-        raise HTTPException(403, '没有当前部长职务')
-
-
-def pending_applications(connection, manager_id: str, store: ApplicationStore) -> list[PendingApplication]:
-    """读取本期已提交且待初审的申请，提交依据不完整时保留该项供核对。
-
-    Args:
-        connection: 同一只读快照的事务连接。
-        manager_id: 当前登录的经办人。
-        store: 已核实的申请存储适配。
-
-    Returns:
-        按申请时间排列的待初审记录。
-
-    Raises:
-        HTTPException: 当前没有部长职责。
-    """
-    _require_minister(connection, manager_id, lock=False)
-    return [item for item in store.pending(connection) if item.level in APPLICATION_LEVELS]
-
-
-def review_hold(item: PendingApplication, snapshot: RouteSnapshot, recorded: dict[str, CourseCondition]) -> str | None:
-    """供初审列表和提交时共同复核版本、逐课依据与当前完成情况。
-
-    Args:
-        item: 已提交的待初审记录。
-        snapshot: 当前本人分配及要求清单。
-        recorded: 本人账号的唯一课程记录。
-
-    Returns:
-        需核对时返回提示，普通达标申请返回空值。
-    """
-    assigned = resolve_courses(item.assignment.account_id, item.level, snapshot.assignments, snapshot.published)
-    if (not assigned or item.assignment not in snapshot.assignments
-            or assigned.course_ids != tuple(course.course_id for course in item.evidence)
-            or any(course.completed is not True for course in item.evidence)):
-        return '在读版本或提交依据待核对'
-    if any(course.completed is None for course in _conditions(assigned, recorded).courses):
-        return '当前课程条件待核对，原申请已保留'
-    return None
-
-
-def confirm_application(connection, manager_id: str, identifier: str, store: ApplicationStore,
-                        changed_course_ids: tuple[str, ...] = ()) -> datetime:
-    """按申请时的逐课依据初审，当前明确未完成的课程须与经办人所见一致。
-
-    Args:
-        connection: 调用方已经开启的事务连接。
-        manager_id: 当前登录的经办人。
-        identifier: 从本人有权查看的队列取得的申请编号。
-        store: 锁定待初审记录和当前分配的事务适配。
-        changed_course_ids: 经办人打开申请时已提示的变化课程，按申请原顺序排列。
-
-    Returns:
-        记录部长初审通过的时间。
-
-    Raises:
-        HTTPException: 无当前权限、本人办理、申请已变或资格依据需要核对。
-    """
-    with connection.begin_nested():
-        _require_minister(connection, manager_id, lock=True)
-        pending = store.pending(connection, identifier)
-        if len(pending) != 1 or pending[0].id != identifier or pending[0].level not in APPLICATION_LEVELS:
-            raise HTTPException(409, '申请已变化，请重新读取初审队列')
-        item = pending[0]
-        student = item.assignment.account_id
-        if student == manager_id:
-            raise HTTPException(403, '本人申请的经办安排待核对')
-        _lock_progress(connection, student)
-        snapshot = store.lock_snapshot(connection, student)
-        recorded = _completed_courses(connection, student)
-        reason = review_hold(item, snapshot, recorded)
-        if reason:
-            raise HTTPException(409, reason)
-        changed = tuple(course.course_id for course in item.evidence if recorded[course.course_id].completed is False)
-        if changed != changed_course_ids:
-            raise HTTPException(409, '课程状态已变化，请重新核对初审队列')
-        reviewed_at = store.forward(connection, identifier, manager_id)
-        if reviewed_at is None:
-            raise HTTPException(409, '申请已办理，请重新读取初审队列')
-        return reviewed_at
 
 
 def _applicant(request: Request) -> str:

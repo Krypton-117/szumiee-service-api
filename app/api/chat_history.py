@@ -49,7 +49,8 @@ class ChatHeader(BaseModel):
     """读取正文前必须能确认的标题和可继续截止时刻。"""
 
     title: Label
-    through: AwareDatetime
+    through: AwareDatetime | None
+    persistent: bool = False
 
 
 class ChatMessage(BaseModel):
@@ -80,6 +81,11 @@ class ChatStore(Protocol):
     def header(self, connection, account: str, identifier: str) -> ChatHeader | None: ...
 
     def messages(self, connection, account: str, identifier: str) -> list[ChatMessage]: ...
+
+
+# 旧前端要求 remainingMs 必须是有限数值。持久化会话本身没有过期时间，
+# 这里仅提供一个兼容值；数据库记录不会因该值被删除或失效。
+PERSISTENT_REMAINING_MS = 2_147_483_647
 
 
 @contextmanager
@@ -124,9 +130,15 @@ def read_chat(id: str, request: Request, user: Identity = Depends(me)) -> ChatDe
         header = store.header(connection, user.id, id)
         if header is None:
             raise HTTPException(404, '会话不存在')
-        remaining = header.through - datetime.now(timezone.utc)
-        if remaining < timedelta(0):
-            raise HTTPException(410, '该对话已超过 7 天，无法继续；请新建对话')
+        if header.persistent:
+            remaining_ms = PERSISTENT_REMAINING_MS
+        else:
+            if header.through is None:
+                raise HTTPException(503, '历史会话暂不可用')
+            remaining = header.through - datetime.now(timezone.utc)
+            if remaining < timedelta(0):
+                raise HTTPException(410, '该对话已超过 7 天，无法继续；请新建对话')
+            remaining_ms = remaining // timedelta(milliseconds=1)
         return ChatDetail(accountId=user.id, id=id, title=header.title,
-                          remainingMs=remaining // timedelta(milliseconds=1),
+                          remainingMs=remaining_ms,
                           messages=store.messages(connection, user.id, id))

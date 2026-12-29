@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from typing import Annotated, Literal, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, StringConstraints, ValidationError, computed_field, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, ValidationError, computed_field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.auth import AuthRoute, Identity, auth_settings, me
@@ -24,6 +24,7 @@ class BadgeDetail(BaseModel):
     name: Label
     reason: Label | None
     count: int = Field(strict=True, gt=0)
+    awardedAt: AwareDatetime | None = None
 
 
 class MemberProject(BaseModel):
@@ -32,6 +33,10 @@ class MemberProject(BaseModel):
     id: Label
     name: Label
     status: Literal['active', 'completed', 'unknown']
+    role: Label | None = None
+    summary: str | None = None
+    startedAt: AwareDatetime | None = None
+    completedAt: AwareDatetime | None = None
 
 
 class MyBadges(BaseModel):

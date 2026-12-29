@@ -78,8 +78,10 @@ class Identity(BaseModel):
     """返回页面需要的最小账号信息。"""
 
     id: str
+    username: str
     name: str
     role: str
+    role_label: str
     menu_scopes: list[str]
 
 
@@ -181,10 +183,18 @@ def identity(row) -> Identity:
         (tag for tag in normalized_roles if tag in menu_scopes or tag == "mgmt"),
         "student",
     )
+    role_label = {
+        "student": "学员",
+        "ta": "助教",
+        "department_head": "部长",
+        "mgmt": "部长",
+    }.get(role, "学员")
     return Identity(
         id=str(row["account_id"]),
+        username=str(row.get("username") or ""),
         name=row["name"],
         role=role,
+        role_label=role_label,
         menu_scopes=menu_scopes,
     )
 
@@ -229,7 +239,7 @@ def login(body: LoginBody, request: Request, response: Response) -> Identity:
         COOKIE_NAME,
         token,
         max_age=SESSION_SECONDS,
-        path=COOKIE_PATH,
+        path=getattr(settings, "cookie_path", COOKIE_PATH),
         secure=settings.cookie_secure,
         httponly=True,
         samesite="lax",
@@ -275,6 +285,6 @@ def logout(request: Request) -> Response:
     # 即使 Cookie 已无效，也通知浏览器删除它，便于重复退出。
     response = Response(status_code=204)
     response.delete_cookie(
-        COOKIE_NAME, path=COOKIE_PATH, secure=settings.cookie_secure, httponly=True, samesite="lax"
+        COOKIE_NAME, path=getattr(settings, "cookie_path", COOKIE_PATH), secure=settings.cookie_secure, httponly=True, samesite="lax"
     )
     return response

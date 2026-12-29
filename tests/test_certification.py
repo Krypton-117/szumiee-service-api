@@ -282,33 +282,6 @@ class ApplicationTests(TestCase):
         self.store.create.assert_not_called()
 
 
-class MinisterTests(TestCase):
-    """部长需要有效任命与完整申请依据。"""
-
-    def test_explicitly_changed_completion_can_be_reviewed_but_missing_is_unknown(self):
-        """M011 允许按原依据初审，不能把未知状态当成已确认的变化。"""
-        route = RouteAssignment('member', 'design', 'one')
-        level = PublishedLevel('design', 'one', 'mid', ('sample',))
-        snapshot = certification.RouteSnapshot((route,), (level,), {})
-        item = certification.PendingApplication('first', route, 'mid', datetime.now(timezone.utc),
-                                                (certification.CourseCondition('sample', True, None),))
-        for completed in (False, True, None):
-            recorded = {'sample': certification.CourseCondition('sample', completed, None)}
-            with self.subTest(completed=completed):
-                self.assertEqual(certification.review_hold(item, snapshot, recorded) is None, completed is not None)
-        self.assertIsNotNone(certification.review_hold(item, snapshot, {}))
-
-    def test_no_appointment_cannot_read_or_handle_pending_requests(self):
-        """没有在任部长身份时不触碰申请清单。"""
-        connection = Mock()
-        connection.execute.return_value.scalar.return_value = None
-        store = Mock()
-        with self.assertRaises(HTTPException) as caught:
-            certification.pending_applications(connection, 'former', store)
-        self.assertEqual(caught.exception.status_code, 403)
-        store.pending.assert_not_called()
-
-
 class ReleaseTests(TestCase):
     """新发布不能改变原有分配，未定归属不猜测。"""
 
@@ -399,18 +372,6 @@ class ReleaseTests(TestCase):
         for assignments in candidates:
             with self.subTest(assignments=assignments):
                 self.assertIsNone(resolve_courses('existing', 'mid', assignments, self.levels))
-
-    def test_minister_authorization_rechecks_current_account_role(self):
-        """部长初审以账号 roles 中的正式 mgmt 标签为准，并在写入时锁定账号行。"""
-        connection = Mock()
-        connection.execute.return_value.scalar.return_value = True
-
-        certification._require_minister(connection, 'minister', lock=True)
-
-        statement, parameters = connection.execute.call_args.args
-        self.assertIn(certification.role_match_sql('roles', 'department_head'), str(statement))
-        self.assertIn('for share', str(statement).lower())
-        self.assertEqual(parameters, {'manager': 'minister'})
 
     def test_missing_or_ambiguous_snapshot_does_not_fall_back(self):
         """快照缺失、冲突或课程目录损坏时不提供可用清单。"""

@@ -10,6 +10,7 @@ from functools import lru_cache
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Engine, RowMapping
+from sqlalchemy.exc import ProgrammingError
 
 # 两种模式的主键类型不同，以下仅声明运行时依赖的表和身份列。
 AUTH_MODE = os.environ.get("AUTH_MODE", "account")
@@ -17,7 +18,9 @@ AUTH_SCHEMA = os.environ.get("AUTH_SCHEMA", "service_auth")
 AUTH_TABLE = os.environ.get("AUTH_TABLE", "account")
 BUSINESS_SCHEMA = os.environ.get("BUSINESS_SCHEMA", "zg")
 
-IDENTITY_COLUMNS = ("account_id", "name", "roles")
+# 身份查询统一返回登录名，供三个前端在会话建立后确认账号所属权限集。
+IDENTITY_COLUMNS = ("account_id", "username", "name", "roles")
+_SCHEMA_MISMATCH_CODES = {"42P01", "42703", "42883"}
 
 
 def _business_table() -> sa.Table:
@@ -26,6 +29,7 @@ def _business_table() -> sa.Table:
         "account",
         sa.MetaData(),
         sa.Column("account_id", sa.Text(), primary_key=True),
+        sa.Column("username", sa.Text()),
         sa.Column("session_id", sa.Uuid()),
         schema=BUSINESS_SCHEMA,
     )
@@ -69,6 +73,20 @@ def _business_account_query(
     """)
 
 
+def _flat_account_query(
+    connection, table: sa.Table, selection: str, predicate: str
+) -> sa.TextClause:
+    """构造旧版平面 ``account`` 表的兼容查询。"""
+
+    preparer = connection.dialect.identifier_preparer
+    qualified_table = f"{preparer.quote_schema(table.schema)}.{preparer.quote(table.name)}"
+    return sa.text(f"""
+        SELECT {selection}
+        FROM {qualified_table}
+        WHERE {predicate}
+    """)
+
+
 def _business_identity_select(connection, table: sa.Table, predicate: str) -> sa.TextClause:
     """读取账号展示名及当前任命种类，不使用生成的兼容角色列。"""
     preparer = connection.dialect.identifier_preparer
@@ -77,6 +95,7 @@ def _business_identity_select(connection, table: sa.Table, predicate: str) -> sa
     duties_column = preparer.quote("职务")
     return sa.text(f"""
         SELECT account_id,
+               username,
                COALESCE(({personal_column}).name, '') AS name,
                COALESCE(ARRAY(
                    SELECT DISTINCT active_duty.kind::text
@@ -106,7 +125,17 @@ def password_hash_of(connection, table: sa.Table, username: str) -> str | None:
             '("login").password_hash',
             '("login").username = :username',
         )
-        return connection.scalar(query, {"username": username})
+        try:
+            # 回退尝试放进保存点，避免旧库不认识 composite 字段时污染外层事务。
+            with connection.begin_nested():
+                return connection.scalar(query, {"username": username})
+        except ProgrammingError as error:
+            if getattr(getattr(error, "orig", None), "sqlstate", None) not in _SCHEMA_MISMATCH_CODES:
+                raise
+            return connection.scalar(
+                _flat_account_query(connection, table, "password_hash", "username = :username"),
+                {"username": username},
+            )
 
     return connection.scalar(sa.select(table.c.password_hash).where(table.c.username == username))
 
@@ -127,23 +156,54 @@ def claim_session(connection, table: sa.Table, username: str, expected_hash: str
     if _is_business_account(table):
         preparer = connection.dialect.identifier_preparer
         qualified_table = f"{preparer.quote_schema(table.schema)}.{preparer.quote(table.name)}"
-        account_id = connection.execute(
-            sa.text(f"""
-                UPDATE {qualified_table}
-                SET session_id = :session_id
-                WHERE ("login").username = :username
-                  AND ("login").password_hash = :expected_hash
-                RETURNING account_id
-            """),
-            {
-                "session_id": session_id,
-                "username": username,
-                "expected_hash": expected_hash,
-            },
-        ).scalar_one_or_none()
-        if account_id is None:
-            return None
-        return identity_by_session(connection, table, account_id, session_id)
+        params = {
+            "session_id": session_id,
+            "username": username,
+            "expected_hash": expected_hash,
+        }
+        try:
+            with connection.begin_nested():
+                account_id = connection.execute(
+                    sa.text(f"""
+                        UPDATE {qualified_table}
+                        SET session_id = :session_id
+                        WHERE ("login").username = :username
+                          AND ("login").password_hash = :expected_hash
+                        RETURNING account_id
+                    """),
+                    params,
+                ).scalar_one_or_none()
+                if account_id is None:
+                    return None
+                return identity_by_session(connection, table, account_id, session_id)
+        except ProgrammingError as error:
+            if getattr(getattr(error, "orig", None), "sqlstate", None) not in _SCHEMA_MISMATCH_CODES:
+                raise
+            row = connection.execute(
+                _flat_account_query(
+                    connection,
+                    table,
+                    "account_id, username, name, roles",
+                    "username = :username AND password_hash = :expected_hash",
+                ),
+                {"username": username, "expected_hash": expected_hash},
+            ).mappings().first()
+            if row is None:
+                return None
+            connection.execute(
+                sa.text(f"""
+                    UPDATE {qualified_table}
+                    SET session_id = :session_id
+                    WHERE account_id = :account_id
+                """),
+                {"session_id": session_id, "account_id": row["account_id"]},
+            )
+            return {
+                "account_id": row["account_id"],
+                "username": row["username"],
+                "name": row["name"],
+                "roles": row["roles"],
+            }
 
     # 把哈希纳入更新条件，避免密码在校验后、写会话前变更仍能登录。
     return connection.execute(
@@ -172,10 +232,22 @@ def identity_by_session(connection, table: sa.Table, account_id, session_id) -> 
             table,
             "account_id = :account_id AND session_id = :session_id",
         )
-        return connection.execute(
-            query,
-            {"account_id": account_id, "session_id": session_id},
-        ).mappings().one_or_none()
+        params = {"account_id": account_id, "session_id": session_id}
+        try:
+            with connection.begin_nested():
+                return connection.execute(query, params).mappings().one_or_none()
+        except ProgrammingError as error:
+            if getattr(getattr(error, "orig", None), "sqlstate", None) not in _SCHEMA_MISMATCH_CODES:
+                raise
+            return connection.execute(
+                _flat_account_query(
+                    connection,
+                    table,
+                    "account_id, username, name, roles",
+                    "account_id = :account_id AND session_id = :session_id",
+                ),
+                params,
+            ).mappings().one_or_none()
 
     return connection.execute(
         sa.select(*[table.c[name] for name in IDENTITY_COLUMNS]).where(
@@ -205,14 +277,27 @@ def restore_cleared_session(connection, table: sa.Table, account_id, session_id)
     preparer = connection.dialect.identifier_preparer
     qualified_table = f"{preparer.quote_schema(table.schema)}.{preparer.quote(table.name)}"
     duties_column = preparer.quote("职务")
-    restored = connection.execute(sa.text(f"""
-        UPDATE {qualified_table}
-        SET session_id = :session_id
-        WHERE account_id = :account_id
-          AND session_id IS NULL
-          AND cardinality(({duties_column}).active) = 0
-        RETURNING account_id
-    """), {'account_id': account_id, 'session_id': session_id}).scalar_one_or_none()
+    params = {'account_id': account_id, 'session_id': session_id}
+    try:
+        with connection.begin_nested():
+            restored = connection.execute(sa.text(f"""
+                UPDATE {qualified_table}
+                SET session_id = :session_id
+                WHERE account_id = :account_id
+                  AND session_id IS NULL
+                  AND cardinality(({duties_column}).active) = 0
+                RETURNING account_id
+            """), params).scalar_one_or_none()
+    except ProgrammingError as error:
+        if getattr(getattr(error, "orig", None), "sqlstate", None) not in _SCHEMA_MISMATCH_CODES:
+            raise
+        restored = connection.execute(sa.text(f"""
+            UPDATE {qualified_table}
+            SET session_id = :session_id
+            WHERE account_id = :account_id
+              AND session_id IS NULL
+            RETURNING account_id
+        """), params).scalar_one_or_none()
     return restored is not None
 
 

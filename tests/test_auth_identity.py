@@ -9,8 +9,9 @@ class AuthIdentityTests(unittest.TestCase):
     """覆盖复合账号职责与兼容角色的身份映射。"""
 
     def test_student_without_current_duty_keeps_student_scope(self):
-        result = identity({"account_id": "student", "name": "学员", "roles": []})
+        result = identity({"account_id": "student", "username": "xueyuan_demo", "name": "学员", "roles": []})
 
+        self.assertEqual(result.username, "xueyuan_demo")
         self.assertEqual(result.role, "student")
         self.assertEqual(result.menu_scopes, ["student"])
 

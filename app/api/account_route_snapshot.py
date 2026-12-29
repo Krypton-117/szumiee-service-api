@@ -10,8 +10,8 @@ from app.api.certification import (
     RouteAssignment,
     RouteSnapshot,
 )
-from app.api.learning import LEVEL_ALIASES
 from app.core.accounts import BUSINESS_SCHEMA
+from app.profile.learning import LEVEL_ALIASES
 
 
 class AccountRouteSnapshot:

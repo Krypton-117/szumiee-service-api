@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.api.report_time import ReportPeriod
+ReportPeriod = Literal['上午', '下午']
 
 
 class Task(BaseModel):
@@ -98,12 +98,6 @@ class Level(ProgressSummary):
 class Progress(BaseModel):
     draftScope: str = Field(min_length=1, description='本人草稿分区，用于识别换号前的编辑上下文')
     levels: list[Level]
-
-
-class UpdatedProgress(BaseModel):
-    chapter: Chapter
-    course: CourseSummary
-    level: ProgressSummary
 
 
 class ProgressError(BaseModel):
